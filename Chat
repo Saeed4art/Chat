@@ -1,0 +1,592 @@
+import os
+import sqlite3
+import uuid
+from datetime import datetime
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from typing import Optional, List
+
+try:
+    import google.generativeai as genai
+except ImportError:
+    genai = None
+
+# --- Configuration ---
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or "YOUR_GEMINI_API_KEY"
+DATABASE = "chatbot.db"
+STATIC_FOLDER = "static"
+
+# --- Database Functions ---
+def init_db():
+    """Initialize SQLite database for conversations and messages"""
+    conn = sqlite3.connect(DATABASE)
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    c.execute('''CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id TEXT,
+        role TEXT,
+        content TEXT,
+        timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (conversation_id) REFERENCES conversations(id)
+    )''')
+    conn.commit()
+    conn.close()
+
+def get_db():
+    """Get database connection"""
+    return sqlite3.connect(DATABASE)
+
+def create_conversation():
+    """Create new conversation"""
+    cid = str(uuid.uuid4())
+    db = get_db()
+    db.execute("INSERT INTO conversations (id) VALUES (?)", (cid,))
+    db.commit()
+    db.close()
+    return cid
+
+def save_message(conversation_id, role, content):
+    """Save message to database"""
+    db = get_db()
+    db.execute(
+        "INSERT INTO messages (conversation_id, role, content) VALUES (?, ?, ?)",
+        (conversation_id, role, content)
+    )
+    db.execute(
+        "UPDATE conversations SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
+        (conversation_id,)
+    )
+    db.commit()
+    db.close()
+
+def get_messages(conversation_id):
+    """Get all messages from conversation"""
+    db = get_db()
+    cur = db.execute(
+        "SELECT role, content, timestamp FROM messages WHERE conversation_id=? ORDER BY timestamp",
+        (conversation_id,)
+    )
+    results = [{"role": r, "content": c, "timestamp": t} for r, c, t in cur.fetchall()]
+    db.close()
+    return results
+
+def gemini_response(history: List[dict], new_message: str) -> str:
+    """Get response from Gemini AI"""
+    if not genai:
+        return "Google Generative AI SDK not installed. Install with: pip install google-generativeai"
+    
+    try:
+        genai.configure(api_key=GEMINI_API_KEY)
+        model = genai.GenerativeModel('gemini-pro')
+        
+        # Format messages for API
+        messages = [{"role": m["role"], "parts": [m["content"]]} for m in history]
+        messages.append({"role": "user", "parts": [new_message]})
+        
+        # Get response
+        resp = model.generate_content(
+            contents=messages,
+            generation_config={
+                "max_output_tokens": 2048,
+                "temperature": 0.7,
+                "top_p": 0.95,
+            }
+        )
+        return resp.text
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+# --- Pydantic Models ---
+class ChatRequest(BaseModel):
+    message: str
+    conversation_id: Optional[str] = None
+
+class ChatResponse(BaseModel):
+    response: str
+    conversation_id: str
+    timestamp: str
+
+# --- FastAPI Setup ---
+app = FastAPI(title="Gemini-like ChatBot")
+
+# Add CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# --- HTML Frontend ---
+FRONTEND_HTML = '''<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gemini ChatBot</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 10px;
+        }
+
+        #wrapper {
+            width: 100%;
+            max-width: 600px;
+            height: 90vh;
+            max-height: 800px;
+            background: white;
+            border-radius: 16px;
+            box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+
+        #header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 20px;
+            text-align: center;
+            font-size: 1.5rem;
+            font-weight: bold;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+        }
+
+        #chat {
+            flex: 1;
+            padding: 20px;
+            overflow-y: auto;
+            background: #f7f7f7;
+            display: flex;
+            flex-direction: column;
+            gap: 15px;
+        }
+
+        #chat::-webkit-scrollbar {
+            width: 8px;
+        }
+
+        #chat::-webkit-scrollbar-track {
+            background: #f1f1f1;
+            border-radius: 10px;
+        }
+
+        #chat::-webkit-scrollbar-thumb {
+            background: #888;
+            border-radius: 10px;
+        }
+
+        #chat::-webkit-scrollbar-thumb:hover {
+            background: #555;
+        }
+
+        .msg-container {
+            display: flex;
+            margin-bottom: 5px;
+            animation: fadeIn 0.3s ease-in;
+        }
+
+        @keyframes fadeIn {
+            from {
+                opacity: 0;
+                transform: translateY(10px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        .msg-container.user {
+            justify-content: flex-end;
+        }
+
+        .msg-content {
+            max-width: 75%;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+        }
+
+        .msg-container.user .msg-content {
+            align-items: flex-end;
+        }
+
+        .bubble {
+            padding: 12px 16px;
+            border-radius: 18px;
+            line-height: 1.5;
+            word-wrap: break-word;
+            white-space: pre-wrap;
+            font-size: 0.95rem;
+        }
+
+        .msg-container.user .bubble {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border-bottom-right-radius: 4px;
+            box-shadow: 0 2px 8px rgba(102, 126, 234, 0.4);
+        }
+
+        .msg-container.assistant .bubble {
+            background: white;
+            color: #333;
+            border-bottom-left-radius: 4px;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+            border: 1px solid #e0e0e0;
+        }
+
+        .timestamp {
+            font-size: 0.75rem;
+            color: #999;
+            padding: 0 8px;
+        }
+
+        .loading {
+            display: flex;
+            gap: 6px;
+            padding: 12px 16px;
+            background: white;
+            border-radius: 18px;
+            border-bottom-left-radius: 4px;
+            border: 1px solid #e0e0e0;
+            max-width: fit-content;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+        }
+
+        .dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #667eea;
+            animation: bounce 1.4s infinite;
+        }
+
+        .dot:nth-child(2) {
+            animation-delay: 0.2s;
+        }
+
+        .dot:nth-child(3) {
+            animation-delay: 0.4s;
+        }
+
+        @keyframes bounce {
+            0%, 80%, 100% {
+                transform: scale(1);
+                opacity: 0.5;
+            }
+            40% {
+                transform: scale(1.2);
+                opacity: 1;
+            }
+        }
+
+        #form {
+            display: flex;
+            padding: 15px;
+            border-top: 1px solid #e0e0e0;
+            background: white;
+            gap: 10px;
+        }
+
+        #input {
+            flex: 1;
+            padding: 12px 16px;
+            font-size: 0.95rem;
+            border: 1px solid #e0e0e0;
+            border-radius: 24px;
+            outline: none;
+            transition: border-color 0.3s;
+            font-family: inherit;
+        }
+
+        #input:focus {
+            border-color: #667eea;
+            box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.1);
+        }
+
+        #send {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border: none;
+            border-radius: 24px;
+            width: 50px;
+            height: 50px;
+            cursor: pointer;
+            font-size: 1.2rem;
+            transition: transform 0.2s, box-shadow 0.2s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 2px 8px rgba(102, 126, 234, 0.4);
+        }
+
+        #send:hover:not(:disabled) {
+            transform: scale(1.05);
+            box-shadow: 0 4px 12px rgba(102, 126, 234, 0.6);
+        }
+
+        #send:active:not(:disabled) {
+            transform: scale(0.95);
+        }
+
+        #send:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+
+        .empty-state {
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            height: 100%;
+            text-align: center;
+            color: #999;
+        }
+
+        .empty-state h2 {
+            font-size: 1.8rem;
+            margin-bottom: 10px;
+            color: #667eea;
+        }
+
+        .empty-state p {
+            color: #999;
+            font-size: 1rem;
+        }
+
+        @media (max-width: 600px) {
+            #wrapper {
+                max-height: 100vh;
+                border-radius: 0;
+            }
+            
+            .msg-content {
+                max-width: 85% !important;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div id="wrapper">
+        <div id="header">💬 Gemini ChatBot</div>
+        <div id="chat">
+            <div class="empty-state">
+                <h2>Welcome! 👋</h2>
+                <p>Start a conversation with the AI assistant</p>
+            </div>
+        </div>
+        <form id="form">
+            <input 
+                type="text"
+                id="input" 
+                autocomplete="off" 
+                placeholder="Type your message..."
+                aria-label="Chat message input"
+            />
+            <button id="send" type="submit" aria-label="Send message">📤</button>
+        </form>
+    </div>
+
+    <script>
+        let conversation_id = null;
+        const chatDiv = document.getElementById("chat");
+        const input = document.getElementById("input");
+        const sendBtn = document.getElementById("send");
+        const form = document.getElementById("form");
+
+        function clearEmptyState() {
+            const emptyState = chatDiv.querySelector(".empty-state");
+            if (emptyState) {
+                emptyState.remove();
+            }
+        }
+
+        function addMessage(role, text, ts) {
+            clearEmptyState();
+            
+            const msgContainer = document.createElement("div");
+            msgContainer.className = `msg-container ${role}`;
+            
+            const msgContent = document.createElement("div");
+            msgContent.className = "msg-content";
+            
+            const bubble = document.createElement("div");
+            bubble.className = "bubble";
+            bubble.textContent = text;
+            
+            const timestamp = document.createElement("span");
+            timestamp.className = "timestamp";
+            const date = new Date(ts || Date.now());
+            timestamp.textContent = date.toLocaleTimeString([], { 
+                hour: '2-digit', 
+                minute: '2-digit' 
+            });
+            
+            msgContent.appendChild(bubble);
+            msgContent.appendChild(timestamp);
+            msgContainer.appendChild(msgContent);
+            chatDiv.appendChild(msgContainer);
+            
+            chatDiv.scrollTop = chatDiv.scrollHeight;
+        }
+
+        function addLoading() {
+            clearEmptyState();
+            
+            const loader = document.createElement("div");
+            loader.className = "msg-container assistant";
+            loader.id = "loading-indicator";
+            
+            const msgContent = document.createElement("div");
+            msgContent.className = "msg-content";
+            
+            const loadingDiv = document.createElement("div");
+            loadingDiv.className = "loading";
+            loadingDiv.innerHTML = '<div class="dot"></div><div class="dot"></div><div class="dot"></div>';
+            
+            msgContent.appendChild(loadingDiv);
+            loader.appendChild(msgContent);
+            chatDiv.appendChild(loader);
+            
+            chatDiv.scrollTop = chatDiv.scrollHeight;
+        }
+
+        function removeLoading() {
+            const loader = document.getElementById("loading-indicator");
+            if (loader) {
+                loader.remove();
+            }
+        }
+
+        form.onsubmit = async (e) => {
+            e.preventDefault();
+            
+            const text = input.value.trim();
+            if (!text) return;
+            
+            // Disable input while processing
+            input.disabled = true;
+            sendBtn.disabled = true;
+            
+            // Add user message
+            addMessage("user", text, new Date());
+            input.value = "";
+            
+            // Add loading indicator
+            addLoading();
+            
+            try {
+                const res = await fetch("/api/chat", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        message: text,
+                        conversation_id: conversation_id
+                    })
+                });
+                
+                if (!res.ok) {
+                    throw new Error("Failed to get response");
+                }
+                
+                const data = await res.json();
+                conversation_id = data.conversation_id;
+                
+                removeLoading();
+                addMessage("assistant", data.response, data.timestamp);
+            } catch (error) {
+                removeLoading();
+                addMessage("assistant", `Error: ${error.message}`, new Date());
+            } finally {
+                input.disabled = false;
+                sendBtn.disabled = false;
+                input.focus();
+            }
+        };
+
+        // Focus input on load
+        input.focus();
+    </script>
+</body>
+</html>
+'''
+
+# --- API Routes ---
+@app.post("/api/chat", response_model=ChatResponse)
+def chat(chat_req: ChatRequest):
+    """Send a message and get a response from Gemini"""
+    # Create new conversation if needed
+    conv_id = chat_req.conversation_id or create_conversation()
+    
+    # Get conversation history
+    history = get_messages(conv_id)
+    
+    # Get AI response
+    reply = gemini_response(history, chat_req.message)
+    
+    # Save messages
+    save_message(conv_id, "user", chat_req.message)
+    save_message(conv_id, "assistant", reply)
+    
+    return ChatResponse(
+        response=reply,
+        conversation_id=conv_id,
+        timestamp=datetime.now().isoformat()
+    )
+
+@app.get("/api/conversation/{conversation_id}")
+def get_conv(conversation_id: str):
+    """Get all messages in a conversation"""
+    msgs = get_messages(conversation_id)
+    return {"conversation_id": conversation_id, "messages": msgs}
+
+@app.get("/api/health")
+def health():
+    """Health check endpoint"""
+    return {"status": "ok"}
+
+@app.get("/")
+def root():
+    """Serve the frontend"""
+    return FileResponse("index.html")
+
+# --- Startup Events ---
+@app.on_event("startup")
+def startup_event():
+    """Initialize on startup"""
+    init_db()
+    
+    # Create index.html if it doesn't exist
+    if not os.path.exists("index.html"):
+        with open("index.html", "w", encoding="utf-8") as f:
+            f.write(FRONTEND_HTML)
+
+# --- Main ---
+if __name__ == "__main__":
+    import uvicorn
+    print("🚀 Starting Gemini ChatBot on http://localhost:8000")
+    print("💡 Make sure to set GEMINI_API_KEY environment variable!")
+    uvicorn.run(app, host="0.0.0.0", port=8000)
